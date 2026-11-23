@@ -65,16 +65,19 @@ def get_ask_other_model_keyboard() -> InlineKeyboardMarkup:
 
 def get_answer_keyboard(
     export_id: int | None = None, *, ask_other: bool = False,
-    remember_id: int | None = None,
+    remember_id: int | None = None, limit_hit: bool = False,
 ) -> InlineKeyboardMarkup | None:
     """Action row under an AI answer: 📄 PDF / 📝 MD export + re-ask.
 
     ``export_id`` is the database id of the saved assistant message; the
     export callbacks carry it so the handler can reload the exact answer
-    (with an owner check) instead of trusting callback text. Returns None
+    (with an owner check) instead of trusting callback text.
+    ``limit_hit`` adds the token-limit row: the answer was cut by
+    ``max_tokens`` (or reasoning ate the budget), so the user may raise the
+    limit by 50% of the usual one or ask for a shorter reply. Returns None
     when there would be no buttons at all.
     """
-    if export_id is None and not ask_other and remember_id is None:
+    if export_id is None and not ask_other and remember_id is None and not limit_hit:
         return None
     builder = InlineKeyboardBuilder()
     if export_id is not None:
@@ -84,6 +87,9 @@ def get_answer_keyboard(
         builder.button(text="🔀 Ask another model", callback_data="askother")
     if remember_id is not None:
         builder.button(text="🧠 Remember", callback_data=f"brain:answer:{remember_id}")
+    if limit_hit:
+        builder.button(text="📏 Raise answer limit", callback_data="limit:raise")
+        builder.button(text="✂️ Answer shorter", callback_data="limit:short")
     builder.adjust(2)
     return builder.as_markup()
 

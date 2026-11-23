@@ -478,6 +478,14 @@ class ChatResult:
     # отличить «поиска не было» от «провайдер не сообщил usage»: в обоих
     # случаях model_search_used может быть None/False.
     provider_search_enabled: bool = False
+    # finish_reason успешного ответа («length» = ответ оборван лимитом
+    # max_tokens, в том числе из-за исчерпания бюджета размышлений).
+    finish_reason: str | None = None
+
+    @property
+    def hit_token_limit(self) -> bool:
+        """True, когда ответ оборван лимитом токенов (max_tokens/размышлений)."""
+        return str(self.finish_reason or "").lower() == "length"
 
     @property
     def reasoning_tokens(self) -> int | None:
@@ -558,6 +566,22 @@ def _extract_usage(data: dict[str, Any]) -> dict[str, Any] | None:
     """Return the API ``usage`` block (token counters), when present."""
     usage = data.get("usage")
     return usage if isinstance(usage, dict) and usage else None
+
+
+def _extract_finish_reason(data: dict[str, Any]) -> str | None:
+    """Return ``finish_reason`` of the first choice, when the API sent it.
+
+    ``length`` means the answer was cut by ``max_tokens`` (often because
+    reasoning tokens ate the budget): the handler offers the token-limit
+    keyboard in that case.
+    """
+    choices = data.get("choices") or []
+    if not isinstance(choices, list) or not choices:
+        return None
+    reason = (choices[0] or {}).get("finish_reason") if isinstance(choices[0], dict) else None
+    if reason is None or str(reason).lower() in {"null", "none", ""}:
+        return None
+    return str(reason)
 
 
 def _derive_native_base_url(base_url: str) -> str:
@@ -1048,6 +1072,7 @@ class AIClient:
                         model=attempt_model,
                         errors=errors,
                         metadata=combine_metadata(metadata),
+                        finish_reason=_extract_finish_reason(data),
                     )
                 errors.append(request_error(
                     str(payload["model"]), "EMPTY_RESPONSE", "HTTP 200: no usable answer",
@@ -1444,6 +1469,7 @@ class AIClient:
         tool_acc: dict[int, dict[str, str]] = {}
         usage: dict[str, Any] | None = None
         search_used: bool | None = None if payload.get("enable_search") else False
+        finish_reason: str | None = None
         saw_done = False
         malformed = 0
 
@@ -1475,6 +1501,9 @@ class AIClient:
             for choice in event.get("choices") or []:
                 if not isinstance(choice, dict):
                     continue
+                reason = choice.get("finish_reason")
+                if reason is not None and str(reason).lower() not in {"null", "none", ""}:
+                    finish_reason = str(reason)
                 delta = choice.get("delta")
                 if not isinstance(delta, dict):
                     delta = {}
@@ -1537,6 +1566,7 @@ class AIClient:
             usage=usage,
             metadata=ResponseMetadata(model_search_used=search_used, reasoning_tokens=reasoning_tokens(usage)),
             provider_search_enabled=bool(payload.get("enable_search")),
+            finish_reason=finish_reason,
         )
 
     async def _stream_lines(
@@ -1692,7 +1722,12 @@ class AIClient:
                 finished = True
             search_info = output.get("search_info", event.get("search_info"))
             if delta or isinstance(usage, dict) or isinstance(search_info, dict) or finished:
-                chunk: dict[str, Any] = {"choices": [{"delta": delta}]}
+                # finish_reason должен дойти до общего парсера: «length»
+                # включает клавиатуру лимита токенов.
+                choice_payload: dict[str, Any] = {"delta": delta}
+                if finished:
+                    choice_payload["finish_reason"] = finish_reason
+                chunk: dict[str, Any] = {"choices": [choice_payload]}
                 if isinstance(usage, dict):
                     chunk["usage"] = usage
                 if isinstance(search_info, dict):
@@ -2651,6 +2686,7 @@ class AIClient:
             usage=_extract_usage(data),
             metadata=response_metadata(data, search_enabled=search_enabled),
             provider_search_enabled=bool(search_enabled),
+            finish_reason=_extract_finish_reason(data),
         )
 
 

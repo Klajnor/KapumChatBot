@@ -187,6 +187,14 @@ DEFAULT_LINK_PROMPT = (
     "и выводы."
 )
 
+# Добавляется к системному промпту при нажатии «попросить ответить короче»
+# под оборванным лимитом ответом (callback limit:short).
+CONCISE_ANSWER_HINT = (
+    "Ответь сдержанно и по существу: не описывай промежуточные размышления, "
+    "перебор отвергнутых вариантов и ход своих рассуждений. Сразу давай "
+    "итоговый ответ, компактно, но не теряя главного содержания вопроса."
+)
+
 MSG_UNSUPPORTED_DOCUMENT = (
     "📎 <b>This file type cannot be analyzed.</b>\n\n"
     "Supported formats: <b>PDF</b>, <b>DOCX</b>, <b>XLSX</b>, <b>PPTX</b>, plain text and code "
@@ -1033,6 +1041,13 @@ async def _expand_links_with_content(message: Message, text: str) -> str:
 _last_questions: dict[int, str] = {}
 _LAST_QUESTIONS_CAP = 500
 
+# Сколько раз подряд пользователь жал кнопку «поднять лимит» для одного и того
+# же вопроса: каждый нажим добавляет 50% от обычного лимита (см.
+# ``_next_raise_limit``). Новый вопрос сбрасывает лестницу.
+_limit_raises: dict[int, dict[str, Any]] = {}
+# На сколько обычного лимита увеличивается потолок за одно нажатие кнопки.
+_LIMIT_RAISE_STEP = 0.5
+
 
 def _remember_question(chat_id: int, text: str) -> None:
     if not text:
@@ -1041,6 +1056,21 @@ def _remember_question(chat_id: int, text: str) -> None:
     _last_questions[chat_id] = text
     while len(_last_questions) > _LAST_QUESTIONS_CAP:
         _last_questions.pop(next(iter(_last_questions)))
+
+
+def _next_raise_limit(chat_id: int, question: str, usual: int) -> int:
+    """Вернуть max_tokens для очередного нажатия «поднять лимит».
+
+    Первое нажатие даёт 150% обычного лимита, каждое следующее добавляет ещё
+    50% (200%, 250%…), пока вопрос не сменится. Дешёвая защита от разрастания:
+    лестница не переживает рестарт и ограничена памятью словаря.
+    """
+    entry = _limit_raises.get(chat_id)
+    count = entry["count"] + 1 if entry and entry["question"] == question else 1
+    _limit_raises[chat_id] = {"question": question, "count": count}
+    while len(_limit_raises) > _LAST_QUESTIONS_CAP:
+        _limit_raises.pop(next(iter(_limit_raises)))
+    return max(1, int(usual * (1 + _LIMIT_RAISE_STEP * count)))
 
 
 # --- Edited-message notices -------------------------------------------------
@@ -1120,12 +1150,15 @@ def forget_chat_state(chat_id: int, user_id: int) -> None:
     clear_pending(user_id)
 
 
-def _retry_markup(message: Message, export_id: int | None = None) -> Any:
+def _retry_markup(
+    message: Message, export_id: int | None = None, *, limit_hit: bool = False
+) -> Any:
     """Inline keyboard under an answer: 📄/📝 export + re-ask (private only).
 
     ``export_id`` is the database id of the saved assistant message; the
     export buttons embed it in their callback data so the handler can reload
-    the exact answer with an owner check.
+    the exact answer with an owner check. ``limit_hit`` adds the token-limit
+    row (the answer ended with ``finish_reason == "length"``).
     """
     if not _is_private(message):
         return None
@@ -1136,6 +1169,7 @@ def _retry_markup(message: Message, export_id: int | None = None) -> Any:
             export_id if message.from_user is not None
             and mcp_write_available(message.from_user.id) else None
         ),
+        limit_hit=limit_hit,
     )
 
 
@@ -1772,6 +1806,8 @@ async def _answer_with_ai(
     model_override: str | None = None,
     intent_text: str | None = None,
     from_voice: bool = False,
+    max_tokens_override: int | None = None,
+    concise: bool = False,
 ) -> None:
     """Produce the assistant reply for ``text``: a message and/or an image.
 
@@ -1783,6 +1819,9 @@ async def _answer_with_ai(
     image tools are offered only for an image intent; a confirmed file intent
     appends the ``send_files`` guidance to the system prompt, and a text-only
     answer gets one protocol retry that forces the ``send_files`` call.
+    ``max_tokens_override`` (the token-limit retry buttons) replaces the
+    user's usual answer limit for this one request; ``concise`` adds the
+    «answer briefly, no intermediate reasoning» instruction.
     """
     user = user or message.from_user
     if user is None:
@@ -1790,14 +1829,22 @@ async def _answer_with_ai(
 
     settings = await service.get_user_settings(user.id)
     model = model_override or settings["model"]
+    # Разовые переопределения не должны менять сохранённые настройки: работаем
+    # с копией словаря для _single_shot.
+    shot_settings = {**settings}
+    if max_tokens_override is not None:
+        shot_settings["max_tokens"] = max(1, int(max_tokens_override))
     intent: Intent | None = None
     if config.request_intent and intent_text is not None:
         intent = await classify_request(
             intent_text, model, from_voice=from_voice, skip_reminder=True
         )
+    system_content = f"{system_prompt_for(settings)}\n\n{current_time_hint(get_timezone())}"
+    if concise:
+        system_content += f"\n\n{CONCISE_ANSWER_HINT}"
     history = await service.get_history(message.chat.id, user_id=user.id)
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": f"{system_prompt_for(settings)}\n\n{current_time_hint(get_timezone())}"},
+        {"role": "system", "content": system_content},
         *history,
         {"role": "user", "content": text},
     ]
@@ -1972,9 +2019,9 @@ async def _answer_with_ai(
                     )
                     await printer.discard()
                     printer = None
-                    result = await _single_shot(messages, model, settings, tools_arg)
+                    result = await _single_shot(messages, model, shot_settings, tools_arg)
             else:
-                result = await _single_shot(messages, model, settings, tools_arg)
+                result = await _single_shot(messages, model, shot_settings, tools_arg)
 
             total_elapsed += result.elapsed
             metadata.add(result)
@@ -2140,7 +2187,7 @@ async def _answer_with_ai(
                 # to use tools: one final tools-less request so the user gets
                 # an answer from the results already gathered.
                 logger.info("Tool round limit reached; forcing a final answer")
-                result = await _single_shot(messages, model, settings, None)
+                result = await _single_shot(messages, model, shot_settings, None)
                 request_errors.extend(result.errors)
                 result.tool_calls = []
                 total_elapsed += result.elapsed
@@ -2152,7 +2199,7 @@ async def _answer_with_ai(
                 if printer is not None:
                     await printer.discard()
                     printer = None
-                result = await _single_shot(final_answer_messages(messages), model, settings, None)
+                result = await _single_shot(final_answer_messages(messages), model, shot_settings, None)
                 request_errors.extend(result.errors)
                 total_elapsed += result.elapsed
                 metadata.add(result)
@@ -2179,8 +2226,9 @@ async def _answer_with_ai(
                     model=model,
                     temperature=settings["temperature"],
                     # Запас +50%: аргументы tool-вызова требуют места сверх
-                    # самого содержимого файла.
-                    max_tokens=int(settings["max_tokens"] * 1.5),
+                    # самого содержимого файла (эффективный лимит запроса
+                    # уже учтён в shot_settings).
+                    max_tokens=int(shot_settings["max_tokens"] * 1.5),
                     tools=[files_tool()],
                     tool_choice={
                         "type": "function",
@@ -2201,6 +2249,9 @@ async def _answer_with_ai(
                 )
             break
 
+    # Ответ оборван лимитом токенов (max_tokens или бюджет размышлений):
+    # предлагаем поднять лимит или попросить короткий ответ.
+    limit_hit = result.hit_token_limit
     # Send the textual part first, if any.
     if result.content:
         saved = await service.add_message(
@@ -2224,7 +2275,9 @@ async def _answer_with_ai(
             result.content,
             footer,
             title_source=text,
-            reply_markup=_retry_markup(message, saved.id if saved else None),
+            reply_markup=_retry_markup(
+                message, saved.id if saved else None, limit_hit=limit_hit
+            ),
             # Documents, fetched pages, quotes/forwards and MCP output are
             # framed as untrusted; such answers must stay inside Telegram.
             allow_telegraph=not messages_have_untrusted_content(messages),
@@ -2258,6 +2311,18 @@ async def _answer_with_ai(
             await refund_access(service, user.id, access)
     elif not result.content:
         await refund_access(service, user.id, access)
+        if limit_hit:
+            # HTTP 200 с finish_reason=length и без текста: бюджет размышлений
+            # съел лимит до первого токена ответа. Квота возвращена; кнопки
+            # дают перезапустить вопрос с запасом или просьбой отвечать короче.
+            await safe_answer(
+                message,
+                "📏 <b>The answer hit the token limit before any text was "
+                "produced</b> (reasoning consumed the budget). Quota "
+                "refunded. Retry with a raised limit or a shorter answer:",
+                reply_markup=_retry_markup(message, limit_hit=True),
+            )
+            return
         error_text = (
             "❌ Error communicating with the AI.\n\n"
             "Please try again later. If the problem persists, check the "
@@ -4033,6 +4098,96 @@ async def cb_resend_with_model(callback: CallbackQuery) -> None:
             raise
         finally:
             await service.session.close()
+
+
+# --- Token-limit retry callbacks -------------------------------------------
+
+
+async def _rerun_with_limit(callback: CallbackQuery, *, raise_limit: bool) -> None:
+    """Re-ask the stored last question after a token-limit answer.
+
+    ``raise_limit`` re-asks with the answer limit raised by 50% of the usual
+    one (each further press adds another 50% while the question is the same);
+    the short mode appends the concise-answer instruction to the system
+    prompt. Both consume one quota unit like a new question; the stored
+    settings are not modified.
+    """
+    if callback.from_user is None or callback.message is None:
+        await safe_answer_callback(callback)
+        return
+    origin = callback.message
+    if not _is_private(origin):
+        await safe_answer_callback(
+            callback, "⚠️ This button works in private chats only.", show_alert=True
+        )
+        return
+
+    question = _last_questions.get(origin.chat.id)
+    if not question:
+        await safe_answer_callback(
+            callback,
+            "⚠️ I cannot find your previous question here — please ask it again.",
+            show_alert=True,
+        )
+        return
+
+    if raise_limit:
+        await safe_answer_callback(callback, "Raising the answer limit…")
+        await safe_edit_text(
+            origin, "📏 <b>Re-asking with a raised answer limit…</b>"
+        )
+    else:
+        await safe_answer_callback(callback, "Asking for a shorter answer…")
+        await safe_edit_text(
+            origin, "✂️ <b>Asking the model to answer concisely…</b>"
+        )
+
+    with limits.slot(callback.from_user.id) as granted:
+        if not granted:
+            await safe_answer(origin, limits.BUSY_MESSAGE)
+            return
+        service = await _open_registered_user(callback.from_user)
+        access: AccessResult | None = None
+        try:
+            access = await check_access(service, callback.from_user.id)
+            if not access.allowed:
+                await origin.answer(access.message or get_random_themed_response())
+                return
+            max_tokens_override = None
+            if raise_limit:
+                settings = await service.get_user_settings(callback.from_user.id)
+                max_tokens_override = _next_raise_limit(
+                    origin.chat.id, question, int(settings["max_tokens"])
+                )
+            await _answer_with_ai(
+                origin,
+                service,
+                question,
+                access,
+                user=callback.from_user,
+                max_tokens_override=max_tokens_override,
+                concise=not raise_limit,
+            )
+        except Exception:
+            if access is not None:
+                await refund_access(service, callback.from_user.id, access)
+            raise
+        finally:
+            await service.session.close()
+
+
+@router.callback_query(F.data == "limit:raise")
+@tracked("Raise answer limit")
+async def cb_raise_answer_limit(callback: CallbackQuery) -> None:
+    """Re-ask the last question with the answer limit raised by 50%."""
+    await _rerun_with_limit(callback, raise_limit=True)
+
+
+@router.callback_query(F.data == "limit:short")
+@tracked("Ask for a shorter answer")
+async def cb_shorter_answer(callback: CallbackQuery) -> None:
+    """Re-ask the last question with a concise-answer instruction."""
+    await _rerun_with_limit(callback, raise_limit=False)
 
 
 @router.edited_message(F.rich_message | (F.text & ~F.text.startswith("/")))
