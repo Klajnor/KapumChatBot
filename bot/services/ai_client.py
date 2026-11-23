@@ -1075,12 +1075,15 @@ class AIClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         public: bool = False,
+        tool_choice: dict[str, Any] | None = None,
     ) -> ChatResult:
         """Chat completion with function calling enabled.
 
         Falls back to a plain completion if the model/region rejects tools,
         then moves on to the next model in the chain. ``public`` applies the
         global thinking settings (user-visible answers only).
+        ``tool_choice`` forces a specific tool call (e.g. the send_files
+        protocol retry); the model still builds the arguments itself.
         """
         started = time.monotonic()
         errors: list[AIRequestError] = []
@@ -1096,6 +1099,8 @@ class AIClient:
                 tools=offered,
             )
             payload["tools"] = offered
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
 
             status, data, _elapsed = await self._post_chat(
                 payload, retries=2, model_id=attempt_model, errors=errors
@@ -1106,6 +1111,7 @@ class AIClient:
             # disable thinking for this model.
             if status in {400, 404, 422}:
                 payload.pop("tools", None)
+                payload.pop("tool_choice", None)
                 payload["messages"] = self._without_hint(
                     payload["messages"], TOOL_CALLS_HINT
                 )

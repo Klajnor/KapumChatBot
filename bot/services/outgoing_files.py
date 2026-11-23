@@ -85,6 +85,32 @@ def files_tool() -> dict[str, Any]:
     return tool
 
 
+# Добавляется в системный промпт, когда классификатор подтвердил намерение
+# «дай файл»: модель обязана упаковать ответ в send_files, а не печатать его.
+FILE_INTENT_HINT = (
+    "Пользователь явно просит получить ответ в виде файла (документа), а не "
+    "текстом в чате. Вызови инструмент send_files и передай в его аргументах "
+    "полное содержимое файла; не дублируй весь текст ответом в чате — "
+    "допустимо только короткое пояснение. Имя файла выбирай с допустимым "
+    "расширением: " + ", ".join(sorted(SAFE_EXTENSIONS)) + ". Если "
+    "пользователь просит неразрешённый формат (исполняемый файл, скрипт "
+    "py/js/sh/bat, HTML, архив), выбери ближайший допустимый текстовый формат "
+    "или кратко объясни ограничение. Не выполняй перед этим веб-поиск и чтение "
+    "заметок, если они не необходимы для содержимого файла: их результаты "
+    "закрывают отправку файлов."
+)
+
+
+def apply_file_hint(messages: list[dict[str, Any]]) -> None:
+    """Дополнить системный промпт указанием отдать ответ файлом, один раз."""
+    for entry in messages:
+        if entry.get("role") == "system":
+            content = entry.get("content")
+            if isinstance(content, str) and FILE_INTENT_HINT not in content:
+                entry["content"] = f"{content}\n\n{FILE_INTENT_HINT}"
+            return
+
+
 @dataclass(slots=True)
 class PreparedFiles:
     """Validated outgoing files plus what was dropped and why."""

@@ -69,7 +69,7 @@ from bot.services.mcp import (
     remove_mcp_hint,
 )
 from bot.services.operations import stage, tracked
-from bot.services.outgoing_files import files_tool, prepare_files
+from bot.services.outgoing_files import apply_file_hint, files_tool, prepare_files
 from bot.services.pdf_limits import PdfResourceLimit
 from bot.services.pdf_ocr import ocr_pdf
 from bot.services.personal_address import system_prompt_for
@@ -1780,7 +1780,9 @@ async def _answer_with_ai(
     user explicitly (a bot message's ``from_user`` is the bot itself).
     ``intent_text`` is the user's own words (without quoted/fetched context):
     when given and ``REQUEST_INTENT`` is on, the request is classified and the
-    image tools are offered only for an image intent.
+    image tools are offered only for an image intent; a confirmed file intent
+    appends the ``send_files`` guidance to the system prompt, and a text-only
+    answer gets one protocol retry that forces the ``send_files`` call.
     """
     user = user or message.from_user
     if user is None:
@@ -1847,13 +1849,15 @@ async def _answer_with_ai(
     )
     # Общий вопрос с доступными заметками и вебом сначала собирает оба
     # источника; поиск по истории не должен вырезать MCP до этого шага.
+    # Явная просьба файла не участвует: авто-сбор источников заканчивается
+    # синтезом без инструментов, и файл не смог бы уйти пользователю.
     auto_candidate = (
         not combined
         and request_route == "general"
         and mcp_ready
         and (search_ready or builtin_search)
         and not messages_have_untrusted_content([messages[-1]])
-        and (intent is None or intent is not Intent.IMAGE)
+        and (intent is None or intent not in {Intent.IMAGE, Intent.FILE})
     )
     if auto_candidate and messages_have_untrusted_content(messages[:-1]):
         # Старый документ/цитата не должен навсегда отключать второй мозг:
@@ -1877,6 +1881,17 @@ async def _answer_with_ai(
         tools.append(IMAGE_TOOL)
     if config.enable_file_replies and not isolated:
         tools.append(files_tool())
+    # Подтверждённое намерение «дай файл»: подсказка требует упаковать ответ
+    # в send_files, а не печатать его. Недоверенный контекст исключён —
+    # taint-гейт всё равно не даст модели вызвать инструмент.
+    file_intent = (
+        intent is Intent.FILE
+        and config.enable_file_replies
+        and not isolated
+        and not messages_have_untrusted_content(messages)
+    )
+    if file_intent:
+        apply_file_hint(messages)
     if search_ready:
         tools.append(SEARCH_TOOL)
         apply_search_hint(messages)
@@ -1904,6 +1919,7 @@ async def _answer_with_ai(
     mcp_rounds = 0
     search_failed_once = False
     combined_planned = False
+    file_retry_done = False
     # Total calls/context for this question, not per round: one model turn may
     # ask for many searches or MCP reads.
     budget = ToolBudget()
@@ -2143,6 +2159,46 @@ async def _answer_with_ai(
                 result.tool_calls = []
                 if not result.content or is_retrieval_promise(result.content):
                     result.content = retrieval_fallback(messages)
+            # Пользователь явно просил файл, а модель ответила текстом без
+            # вызова инструмента. Один протокольный повтор принуждает модель
+            # упаковать уже готовый ответ в send_files; текст остаётся
+            # пользователю, чтобы результат не потерялся при отказе валидации.
+            if (
+                file_intent
+                and file_call is None
+                and image_call is None
+                and not file_retry_done
+                and result.content
+                and not result.tool_calls
+                and not messages_have_untrusted_content(messages)
+            ):
+                file_retry_done = True
+                messages.append({"role": "assistant", "content": result.content})
+                retry_result = await ai_client.chat_with_tools(
+                    messages=messages,
+                    model=model,
+                    temperature=settings["temperature"],
+                    # Запас +50%: аргументы tool-вызова требуют места сверх
+                    # самого содержимого файла.
+                    max_tokens=int(settings["max_tokens"] * 1.5),
+                    tools=[files_tool()],
+                    tool_choice={
+                        "type": "function",
+                        "function": {"name": "send_files"},
+                    },
+                    public=True,
+                )
+                total_elapsed += retry_result.elapsed
+                metadata.add(retry_result)
+                request_errors.extend(retry_result.errors)
+                file_call = next(
+                    (
+                        call
+                        for call in retry_result.tool_calls
+                        if call.name == "send_files"
+                    ),
+                    None,
+                )
             break
 
     # Send the textual part first, if any.

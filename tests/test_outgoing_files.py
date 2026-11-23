@@ -6,7 +6,12 @@ from unittest.mock import AsyncMock, patch
 
 from bot.config import config
 from bot.handlers import chat
-from bot.services.outgoing_files import prepare_files, safe_filename
+from bot.services.outgoing_files import (
+    FILE_INTENT_HINT,
+    apply_file_hint,
+    prepare_files,
+    safe_filename,
+)
 
 
 def _args(*names: str, content: str = "data") -> dict:
@@ -73,6 +78,31 @@ class PrepareFilesTests(unittest.TestCase):
     def test_malformed_arguments(self) -> None:
         self.assertEqual(prepare_files({}).files, [])
         self.assertEqual(prepare_files({"files": "a.txt"}).files, [])
+
+
+class FileHintTests(unittest.TestCase):
+    def test_hint_points_to_tool_and_safe_extensions(self) -> None:
+        self.assertIn("send_files", FILE_INTENT_HINT)
+        self.assertIn("txt", FILE_INTENT_HINT)
+        self.assertIn("sql", FILE_INTENT_HINT)
+        # Подсказка предупреждает о неразрешённых форматах.
+        self.assertIn("неразрешённый формат", FILE_INTENT_HINT)
+
+    def test_applied_once_to_system_prompt(self) -> None:
+        messages = [
+            {"role": "system", "content": "Базовый промпт."},
+            {"role": "user", "content": "дай файл"},
+        ]
+        apply_file_hint(messages)
+        first = messages[0]["content"]
+        self.assertTrue(first.endswith(FILE_INTENT_HINT))
+        apply_file_hint(messages)  # идемпотентно
+        self.assertEqual(messages[0]["content"], first)
+
+    def test_no_system_entry_is_left_untouched(self) -> None:
+        messages = [{"role": "user", "content": "дай файл"}]
+        apply_file_hint(messages)
+        self.assertEqual(messages[0]["content"], "дай файл")
 
 
 class SendReplyFilesTests(unittest.IsolatedAsyncioTestCase):

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 from bot.services.request_intent import (
     Intent,
     classify_request,
+    looks_like_file_request,
     looks_like_status_request,
     truncate_for_intent,
 )
@@ -129,6 +130,44 @@ class TestClassify(unittest.IsolatedAsyncioTestCase):
         with patch("bot.services.request_intent.ai_client", client):
             intent = await classify_request("что такое изображение в физике")
         self.assertIs(intent, Intent.CHAT)
+
+    async def test_file_prefilter(self):
+        for text in (
+            "дай файл скрипт для mssql который делает что-то",
+            "пришли файлом",
+            "сделай md-файл",
+            "save it as a file",
+            "отправь файлы с результатами",
+        ):
+            self.assertTrue(looks_like_file_request(text), text)
+        for text in ("почему небо синее", "профайл менеджера", "user profile"):
+            self.assertFalse(looks_like_file_request(text), text)
+
+    async def test_file_confirmed_by_model(self):
+        client = _client("file")
+        with patch("bot.services.request_intent.ai_client", client):
+            intent = await classify_request(
+                "дай файл скрипт для mssql который делает что-то"
+            )
+        self.assertIs(intent, Intent.FILE)
+
+    async def test_file_words_but_model_says_chat(self):
+        client = _client("chat")
+        with patch("bot.services.request_intent.ai_client", client):
+            intent = await classify_request("какие форматы файлов поддерживает telegram")
+        self.assertIs(intent, Intent.CHAT)
+
+    async def test_file_model_failure_falls_back_to_chat(self):
+        client = _client(error=RuntimeError("down"))
+        with patch("bot.services.request_intent.ai_client", client):
+            intent = await classify_request("дай файл со списком")
+        self.assertIs(intent, Intent.CHAT)
+
+    async def test_image_intent_wins_over_file_words(self):
+        client = _client("image")
+        with patch("bot.services.request_intent.ai_client", client):
+            intent = await classify_request("нарисуй кота и пришли файлом")
+        self.assertIs(intent, Intent.IMAGE)
 
     async def test_model_failures_fall_back_to_chat(self):
         for client in (
