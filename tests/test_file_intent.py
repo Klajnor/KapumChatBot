@@ -15,7 +15,7 @@ from bot.config import config
 from bot.handlers import chat
 from bot.services.access import AccessResult
 from bot.services.ai_client import ChatResult, ToolCall
-from bot.services.outgoing_files import FILE_INTENT_HINT
+from bot.services.outgoing_files import file_intent_hint
 from bot.services.request_intent import Intent
 from bot.services.untrusted import wrap_untrusted
 
@@ -112,7 +112,7 @@ class FileIntentFlowTests(unittest.IsolatedAsyncioTestCase):
         await self._run(single, deliver, retry=retry)
         messages, _model, _settings, tools = single.await_args.args
         self.assertEqual(_names(tools), {"send_files"})
-        self.assertIn(FILE_INTENT_HINT, messages[0]["content"])
+        self.assertIn(file_intent_hint(), messages[0]["content"])
 
     async def test_model_file_call_is_executed(self):
         """Модель вызвала send_files — файл уходит пользователю."""
@@ -179,7 +179,7 @@ class FileIntentFlowTests(unittest.IsolatedAsyncioTestCase):
         ]
         await self._run(single, deliver, history=history, retry=retry)
         messages = single.await_args.args[0]
-        self.assertNotIn(FILE_INTENT_HINT, messages[0]["content"])
+        self.assertNotIn(file_intent_hint(), messages[0]["content"])
         retry.assert_not_awaited()
 
     async def test_disabled_file_replies_skip_intent_flow(self):
@@ -193,7 +193,7 @@ class FileIntentFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         messages, _model, _settings, tools = single.await_args.args
         self.assertEqual(_names(tools), set())
-        self.assertNotIn(FILE_INTENT_HINT, messages[0]["content"])
+        self.assertNotIn(file_intent_hint(), messages[0]["content"])
         retry.assert_not_awaited()
 
     async def test_file_intent_is_not_auto_combined(self):

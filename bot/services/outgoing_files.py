@@ -42,7 +42,9 @@ FILES_TOOL: dict[str, Any] = {
             "'пришли файлом', 'сохрани в txt', 'сделай md-файл'). Allowed "
             "formats: " + ", ".join(sorted(SAFE_EXTENSIONS)) + ". Executable "
             "files, scripts, HTML and archives are NOT allowed. Put the full "
-            "file text in `content`. At most {limit} files per reply."
+            "file text in `content`. At most {limit} files per reply: if the "
+            "user asks for more, send the first {limit} and briefly tell the "
+            "user that the rest were not sent and can be requested again."
         ),
         "parameters": {
             "type": "object",
@@ -95,19 +97,28 @@ FILE_INTENT_HINT = (
     "расширением: " + ", ".join(sorted(SAFE_EXTENSIONS)) + ". Если "
     "пользователь просит неразрешённый формат (исполняемый файл, скрипт "
     "py/js/sh/bat, HTML, архив), выбери ближайший допустимый текстовый формат "
-    "или кратко объясни ограничение. Не выполняй перед этим веб-поиск и чтение "
+    "или кратко объясни ограничение. За один ответ можно отправить не более "
+    "{limit} файлов: если пользователь просит больше, отправь первые {limit} "
+    "и предупреди его, что остальные не отправлены (пусть попросит их "
+    "отдельно). Не выполняй перед этим веб-поиск и чтение "
     "заметок, если они не необходимы для содержимого файла: их результаты "
     "закрывают отправку файлов."
 )
 
 
+def file_intent_hint() -> str:
+    """FILE_INTENT_HINT с подставленным лимитом файлов из конфига."""
+    return FILE_INTENT_HINT.replace("{limit}", str(config.reply_files_max))
+
+
 def apply_file_hint(messages: list[dict[str, Any]]) -> None:
     """Дополнить системный промпт указанием отдать ответ файлом, один раз."""
+    hint = file_intent_hint()
     for entry in messages:
         if entry.get("role") == "system":
             content = entry.get("content")
-            if isinstance(content, str) and FILE_INTENT_HINT not in content:
-                entry["content"] = f"{content}\n\n{FILE_INTENT_HINT}"
+            if isinstance(content, str) and hint not in content:
+                entry["content"] = f"{content}\n\n{hint}"
             return
 
 

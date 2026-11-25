@@ -28,6 +28,7 @@ from bot.handlers.status import maybe_status_request
 from bot.keyboards.inline import (
     get_answer_keyboard,
     get_enhance_choice_keyboard,
+    get_files_keyboard,
     get_resend_model_keyboard,
 )
 from bot.services import limits
@@ -1073,6 +1074,37 @@ def _next_raise_limit(chat_id: int, question: str, usual: int) -> int:
     return max(1, int(usual * (1 + _LIMIT_RAISE_STEP * count)))
 
 
+# --- Download buttons for sent files ----------------------------------------
+
+# file_id файлов последнего ответа по чату: кнопка «⬇️ имя» переотправляет
+# файл без повторной генерации. Байты не хранятся; Telegram держит file_id
+# достаточно долго, но запись всё равно живёт ограниченное время.
+_pending_files: dict[int, dict[str, Any]] = {}
+_PENDING_FILES_TTL_SECONDS = 24 * 3600
+_PENDING_FILES_CAP = 500
+# Номер пачки: старые кнопки не должны переотправлять файл из нового ответа.
+_files_batch_counter = 0
+
+
+def _remember_files(chat_id: int, files: list[tuple[str, str]]) -> int:
+    """Запомнить пары (имя, file_id) и вернуть токен новой пачки."""
+    global _files_batch_counter
+    _files_batch_counter += 1
+    token = _files_batch_counter
+    now = time.monotonic()
+    _pending_files.pop(chat_id, None)
+    _pending_files[chat_id] = {
+        "token": token,
+        "files": list(files),
+        "expires": now + _PENDING_FILES_TTL_SECONDS,
+    }
+    for cid in [c for c, item in _pending_files.items() if item["expires"] < now]:
+        _pending_files.pop(cid, None)
+    while len(_pending_files) > _PENDING_FILES_CAP:
+        _pending_files.pop(next(iter(_pending_files)))
+    return token
+
+
 # --- Edited-message notices -------------------------------------------------
 
 # Editing is free and repeatable, so the "message edited" notice is limited to
@@ -1309,6 +1341,30 @@ async def generate_and_send_image(
     return True
 
 
+async def _answer_document_with_retry(
+    message: Message, document: Any, *, label: str = "document"
+) -> Message | None:
+    """Отправить документ, пережив rate limit. None — не отправлен.
+
+    ``label`` — безопасное имя для лога (имя файла или file_id, если имени
+    нет). Две попытки: на 429 ждём ``retry_after``, прочие ошибки Telegram
+    только логируются (файл не должен ронять ответ). Возвращённое сообщение
+    нужно вызывающему: из него берётся file_id и на нём рисуется клавиатура.
+    """
+    for attempt in range(2):
+        try:
+            await throttle.wait(message.chat.id)
+            return await message.answer_document(document)
+        except TelegramRetryAfter as exc:
+            if attempt >= 1:
+                break
+            await asyncio.sleep(float(exc.retry_after) + 0.1)
+        except TelegramAPIError as exc:
+            logger.error("Sending the file %s failed: %s", label, exc)
+            break
+    return None
+
+
 async def send_reply_files(
     message: Message,
     arguments: dict[str, Any],
@@ -1321,6 +1377,7 @@ async def send_reply_files(
 
     Only allowlisted text formats pass validation (see ``outgoing_files``).
     Files beyond ``REPLY_FILES_MAX`` are dropped and the user is told so.
+    The last sent document gets download buttons for every delivered file.
     """
     prepared = prepare_files(arguments)
     if not prepared.files:
@@ -1336,22 +1393,28 @@ async def send_reply_files(
         chat_id=message.chat.id, action=ChatAction.UPLOAD_DOCUMENT
     )
     sent_names: list[str] = []
+    buttons: list[tuple[str, str]] = []
+    last_sent: Message | None = None
     for filename, data in prepared.files:
-        for attempt in range(2):
-            try:
-                await throttle.wait(message.chat.id)
-                await message.answer_document(
-                    BufferedInputFile(data, filename=filename)
-                )
-                sent_names.append(filename)
-                break
-            except TelegramRetryAfter as exc:
-                if attempt >= 1:
-                    break
-                await asyncio.sleep(float(exc.retry_after) + 0.1)
-            except TelegramAPIError as exc:
-                logger.error("Sending the file %s failed: %s", filename, exc)
-                break
+        sent_message = await _answer_document_with_retry(
+            message, BufferedInputFile(data, filename=filename), label=filename
+        )
+        if sent_message is None:
+            continue
+        sent_names.append(filename)
+        file_id = getattr(getattr(sent_message, "document", None), "file_id", None)
+        if file_id:
+            buttons.append((filename, file_id))
+            last_sent = sent_message
+
+    if buttons and last_sent is not None:
+        token = _remember_files(message.chat.id, buttons)
+        try:
+            await last_sent.edit_reply_markup(
+                reply_markup=get_files_keyboard(buttons, token)
+            )
+        except TelegramAPIError as exc:
+            logger.warning("Adding the file download keyboard failed: %s", exc)
 
     notes: list[str] = []
     if prepared.over_limit:
@@ -4188,6 +4251,63 @@ async def cb_raise_answer_limit(callback: CallbackQuery) -> None:
 async def cb_shorter_answer(callback: CallbackQuery) -> None:
     """Re-ask the last question with a concise-answer instruction."""
     await _rerun_with_limit(callback, raise_limit=False)
+
+
+# --- File download callbacks -----------------------------------------------
+
+
+@router.callback_query(F.data.startswith("fdl:"))
+@tracked("Download file")
+async def cb_download_file(callback: CallbackQuery) -> None:
+    """Повторно отправить файл из последнего ответа по сохранённому file_id.
+
+    Байты не хранятся: в кэше только имя и file_id (24 часа). Callback несёт
+    ``fdl:<token>:<index>``: несовпадение токена значит, что чат уже получил
+    новую пачку, и кнопка старого ответа не должна переотправлять чужой файл.
+    Кнопки живут в том чате, куда файлы уже были отправлены, поэтому личка и
+    группа обрабатываются одинаково. Ответ на callback ровно один — после
+    попытки отправки.
+    """
+    try:
+        _, token, index = str(callback.data).split(":", 2)
+        token, index = int(token), int(index)
+    except ValueError:
+        await safe_answer_callback(callback)
+        return
+    if callback.message is None:
+        await safe_answer_callback(callback)
+        return
+
+    chat_id = callback.message.chat.id
+    entry = _pending_files.get(chat_id)
+    if entry is None or entry["expires"] < time.monotonic():
+        _pending_files.pop(chat_id, None)
+        await safe_answer_callback(
+            callback,
+            "⚠️ This file is no longer available — ask the bot to send it again.",
+            show_alert=True,
+        )
+        return
+    if entry["token"] != token:
+        await safe_answer_callback(
+            callback,
+            "⚠️ This file is no longer available — ask the bot to send it again.",
+            show_alert=True,
+        )
+        return
+
+    files: list[tuple[str, str]] = entry["files"]
+    if not 0 <= index < len(files):
+        await safe_answer_callback(callback)
+        return
+
+    name, file_id = files[index]
+    if await _answer_document_with_retry(callback.message, file_id, label=name) is None:
+        await safe_answer_callback(
+            callback, "⚠️ Could not send the file right now.", show_alert=True
+        )
+        return
+    await safe_answer_callback(callback, f"Sent {name}")
 
 
 @router.edited_message(F.rich_message | (F.text & ~F.text.startswith("/")))

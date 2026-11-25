@@ -884,7 +884,7 @@ class Config:
     # Maximum number of files in one reply; the surplus is dropped and the
     # user is told the limit was exceeded.
     reply_files_max: int = field(
-        default_factory=lambda: _env_int("REPLY_FILES_MAX", 10)
+        default_factory=lambda: _env_int("REPLY_FILES_MAX", 5)
     )
     # Maximum size of one generated file (bytes).
     reply_file_max_bytes: int = field(

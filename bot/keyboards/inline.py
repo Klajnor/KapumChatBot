@@ -94,6 +94,26 @@ def get_answer_keyboard(
     return builder.as_markup()
 
 
+def get_files_keyboard(
+    files: list[tuple[str, str]], token: int
+) -> InlineKeyboardMarkup | None:
+    """Кнопки «⬇️ имя» для повторной отправки файлов ответа.
+
+    ``files`` — пары ``(имя, file_id)``, ``token`` — номер пачки в процессе:
+    callback несёт ``fdl:<token>:<index>``, поэтому кнопки старого ответа не
+    могут переотправить файл из новой пачки и file_id в кнопке не хранится.
+    Пустой список даёт None; имя обрезается до 40 символов (вместе с «…»).
+    """
+    if not files:
+        return None
+    builder = InlineKeyboardBuilder()
+    for index, (name, _file_id) in enumerate(files):
+        label = name if len(name) <= 40 else name[:39] + "…"
+        builder.button(text=f"⬇️ {label}", callback_data=f"fdl:{token}:{index}")
+    builder.adjust(1)
+    return builder.as_markup()
+
+
 def get_export_format_keyboard() -> InlineKeyboardMarkup:
     """Format picker for a full-history ``/export`` (PDF or Markdown)."""
     builder = InlineKeyboardBuilder()
