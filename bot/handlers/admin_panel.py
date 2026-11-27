@@ -16,6 +16,7 @@ revoking access, blocking and removing a digest channel require the typed
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 from types import SimpleNamespace
@@ -40,7 +41,7 @@ from bot.handlers.admin import (
     _resolve_target,
 )
 from bot.handlers.tasks import cb_tasks
-from bot.services import db_stats, digest, thinking
+from bot.services import db_stats, digest, thinking, updater
 from bot.services.documents import decode_text_bytes, detect_file_type
 from bot.services.personal_address import normalize_personal_address
 from bot.services.rich import send_rich
@@ -161,10 +162,11 @@ def _home_markup(actor_id: int | None = None) -> InlineKeyboardMarkup:
     if owner:
         b.button(text="🧠 Thinking", callback_data="adm:th")
         b.button(text="🗄 Database", callback_data="adm:db")
+        b.button(text="🔄 Updates", callback_data="adm:upd")
     b.button(text="🔄 Tasks", callback_data="adm:tasks")
     b.button(text="✖ Close", callback_data="adm:close")
     if owner:
-        b.adjust(2, 2, 2, 1, 1)
+        b.adjust(2, 2, 2, 1, 1, 1)
     else:
         b.adjust(2, 2, 1, 1)
     return b.as_markup()
@@ -404,6 +406,9 @@ async def cb_admin(callback: CallbackQuery) -> None:
         )
     elif action.startswith("th"):
         await _thinking_action(callback, actor, action, parts)
+        return
+    elif action.startswith("upd"):
+        await _updates_action(callback, actor, action)
         return
     elif action.startswith("dg"):
         await _digest_action(callback, actor, action, parts)
@@ -1205,6 +1210,140 @@ async def _thinking_input(message: Message, actor: int, text: str) -> None:
     )
     screen, markup = await _thinking_screen(notice)
     await message.answer(screen, reply_markup=markup)
+
+
+# --- Updates (owner only) ----------------------------------------------------------
+
+UPDATE_POLL_STEP = 1.0
+UPDATE_POLL_TIMEOUT = 20.0
+_NO_UPDATER = "Updater is not available on this server (see README)."
+_NO_ANSWER = "The updater did not answer (not installed, busy or failed)."
+_UPDATE_STARTED = (
+    "Update requested. The bot will restart and the result will arrive in "
+    "Telegram. If the updater is busy, it starts at its next check "
+    "(within ~10 minutes)."
+)
+# Лимит Telegram — 4096 символов; запас на экранирование и future-строки.
+MAX_UPDATES_SCREEN_CHARS = 3500
+_UPDATE_ICONS = {
+    "not-installed": "⚠️",
+    "blocked": "⛔",
+    "up-to-date": "✅",
+    "update-available": "⬆️",
+    "updated": "✅",
+    "failed": "❌",
+}
+
+
+def _update_line(name: str, item: Any) -> str:
+    """Одна строка bot/brain: иконка, результат, head → remote и detail."""
+    if not isinstance(item, dict):
+        return f"❔ <b>{name}</b>: <i>no data</i>"
+    result = str(item.get("result") or "unknown")
+    icon = _UPDATE_ICONS.get(result, "❔")
+    jobs = " → ".join(
+        html.escape(str(item[key])) for key in ("head", "remote") if item.get(key)
+    )
+    line = f"{icon} <b>{name}</b>: {html.escape(result.replace('-', ' '))}"
+    if jobs:
+        line += f"  <code>{jobs}</code>"
+    detail = item.get("detail")
+    if detail:
+        line += f"\n<i>{html.escape(str(detail))}</i>"
+    return line
+
+
+def _updates_screen(
+    status: dict, notice: str = ""
+) -> tuple[str, InlineKeyboardMarkup]:
+    lines = ["🔄 <b>Updates</b>", ""]
+    if not status:
+        lines.append("<i>No data yet — press Check for updates.</i>")
+    else:
+        checked = html.escape(str(status.get("checked_at") or "unknown"))
+        mode = html.escape(str(status.get("mode") or "unknown"))
+        lines.append(f"🕒 Last check: <b>{checked}</b> (mode: {mode})")
+        for name in ("bot", "brain"):
+            lines.append(_update_line(name, status.get(name)))
+    if notice:
+        lines.append(f"\n{notice}")
+
+    b = InlineKeyboardBuilder()
+    b.row(
+        _button("🔍 Check for updates", "adm:updc"),
+        _button("⬆ Update", "adm:updu"),
+    )
+    b.row(_button("✖ Back", "adm:home"))
+    text = "\n".join(lines)
+    if len(text) > MAX_UPDATES_SCREEN_CHARS:
+        # Режем по границе строки: так HTML-теги остаются закрытыми.
+        cut = text.rfind("\n", 0, MAX_UPDATES_SCREEN_CHARS)
+        text = text[:cut] + "\n…" if cut > 0 else text[:MAX_UPDATES_SCREEN_CHARS]
+    return text, b.as_markup()
+
+
+async def _updates_show(callback: CallbackQuery, notice: str = "") -> None:
+    text, markup = _updates_screen(updater.read_status(), notice)
+    await _show(callback, text, markup)
+
+
+async def _request_update(callback: CallbackQuery, action: str) -> bool:
+    """Записать заявку; при OSError показать мягкое уведомление."""
+    try:
+        updater.request(action)
+    except OSError:
+        logger.warning("Update request is not writable: %s", updater.REQUEST_PATH)
+        await safe_answer_callback(callback, _NO_UPDATER, show_alert=True)
+        await _updates_show(callback, f"⚠️ {_NO_UPDATER}")
+        return False
+    return True
+
+
+async def _wait_for_status(previous: dict) -> dict:
+    """Опрос статуса после заявки: не дольше UPDATE_POLL_TIMEOUT секунд."""
+    before = (previous.get("checked_at"), previous.get("mode"))
+    attempts = max(1, int(UPDATE_POLL_TIMEOUT / UPDATE_POLL_STEP))
+    for _ in range(attempts):
+        await asyncio.sleep(UPDATE_POLL_STEP)
+        status = updater.read_status()
+        if (status.get("checked_at"), status.get("mode")) != before:
+            return status
+    return updater.read_status()
+
+
+async def _updates_check(callback: CallbackQuery) -> None:
+    before = updater.read_status()
+    if not await _request_update(callback, "check"):
+        return
+    await safe_answer_callback(callback, "Checking…")
+    status = await _wait_for_status(before)
+    answered = (status.get("checked_at"), status.get("mode")) != (
+        before.get("checked_at"),
+        before.get("mode"),
+    )
+    await _show(callback, *_updates_screen(status, "" if answered else _NO_ANSWER))
+
+
+async def _updates_update(callback: CallbackQuery) -> None:
+    if not await _request_update(callback, "update"):
+        return
+    await safe_answer_callback(callback)
+    await _updates_show(callback, f"⬆ {_UPDATE_STARTED}")
+
+
+async def _updates_action(
+    callback: CallbackQuery, actor: int, action: str
+) -> None:
+    if not config.is_owner(actor):
+        await safe_answer_callback(callback, "Owners only", show_alert=True)
+        return
+    if action == "updc":
+        await _updates_check(callback)
+    elif action == "updu":
+        await _updates_update(callback)
+    else:
+        await _updates_show(callback)
+        await safe_answer_callback(callback)
 
 
 # --- Channel digest ----------------------------------------------------------------

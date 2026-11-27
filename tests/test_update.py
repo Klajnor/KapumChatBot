@@ -240,6 +240,7 @@ class UpdateShellTests(unittest.TestCase):
         (self.bot / "scripts").mkdir()
         (self.root / "state").mkdir()
         (self.root / "run").mkdir()
+        (self.root / "chatbot").mkdir()
         (self.root / "key").write_text("fake-key", encoding="utf-8")
         source = (ROOT / "scripts/update.sh").read_text(encoding="utf-8")
         # Загружаем те же определения в память, но без root-only _main.
@@ -250,11 +251,16 @@ BRAIN_DIR={bash_path(self.brain)}
 STATE_DIR={bash_path(self.root / 'state')}
 RUN_DIR={bash_path(self.root / 'run')}
 BACKUP_DIR={bash_path(self.root / 'backups')}
+REQUEST_FILE={bash_path(self.root / 'chatbot/update-request')}
+STATUS_FILE={bash_path(self.root / 'chatbot/update-status')}
+LOCK_FILE={bash_path(self.root / 'run/lock')}
 mkdir -p "$RUN_DIR" "$BACKUP_DIR"
 SUPPORT={bash_path(ROOT / 'scripts/update_support.py')}
 BOT_PY={bash_path(sys.executable)}
 BRAIN_PY="$BOT_PY"
 KEY={bash_path(self.root / 'key')}
+BOT_KEY="$KEY"
+BRAIN_KEY="$KEY"
 CALLS={bash_path(self.root / 'calls')}
 _system_support() {{
     if [ "$1" = trusted ]; then return 0; fi
@@ -277,6 +283,37 @@ systemctl() {{ printf '%s\\n' "$*" >> "$CALLS"; }}
         name = "KapumChatBot" if repo == self.bot else "ObsidianBrain"
         git(repo, "remote", "add", "origin", f"git@github.com:Klajnor/{name}.git")
         git(repo, "update-ref", "refs/remotes/origin/master", new)
+
+    def make_link(self, target: Path, link: Path) -> bool:
+        """Создать настоящий симлинк; False — среда (Windows/Git Bash) не умеет."""
+        for env in ("", "MSYS=winsymlinks:nativestrict "):
+            code = f"rm -f -- {bash_path(link)}; {env}ln -s {bash_path(target)} {bash_path(link)}; [ -L {bash_path(link)} ]"
+            if subprocess.run(
+                [BASH, "--noprofile", "--norc", "-c", code], capture_output=True, timeout=20, check=False,
+            ).returncode == 0:
+                return True
+        subprocess.run(
+            [BASH, "--noprofile", "--norc", "-c", f"rm -f -- {bash_path(link)}"],
+            capture_output=True, timeout=20, check=False,
+        )
+        return False
+
+    def make_fifo(self, path: Path) -> bool:
+        """Создать FIFO; False — среда (Windows/Git Bash) не умеет."""
+        code = f"mkfifo -- {bash_path(path)}; [ -p {bash_path(path)} ]"
+        return subprocess.run(
+            [BASH, "--noprofile", "--norc", "-c", code], capture_output=True, timeout=20, check=False,
+        ).returncode == 0
+
+    def status(self) -> dict[str, list[str]]:
+        """Разобрать update-status: имя поля -> поля после имени."""
+        lines = {}
+        text = (self.root / "chatbot/update-status").read_text(encoding="utf-8")
+        for line in text.splitlines():
+            fields = line.split("\t")
+            self.assertIn(fields[0], {"checked_at", "mode", "bot", "brain"}, line)
+            lines[fields[0]] = fields[1:]
+        return lines
 
     def test_no_changes_does_not_stop_service(self):
         self.prepare_remote(self.bot, self.bot_old)
@@ -607,6 +644,211 @@ _notify_result
         detail = (self.root / "calls").read_text(encoding="utf-8")
         self.assertIn("brain.mcp (exit 13)", detail)
         self.assertNotIn("PRIVATE_NOTE_SECRET", detail)
+
+    def test_manual_check_reports_status_without_touching_code_or_services(self):
+        new = candidate(self.bot, {"module.py": "value = 2\n"})
+        self.prepare_remote(self.bot, new)
+        self.prepare_remote(self.brain, self.brain_old)
+        (self.root / "chatbot/update-request").write_text("check\n", encoding="utf-8")
+        self.run_bash('''
+flock() { return 0; }
+exec 9>"$LOCK_FILE"
+_read_request
+test "$MODE" = check
+_lock
+test ! -f "$REQUEST_FILE"
+_check_all
+test "$UPD_BOT" = 1
+_write_status
+''')
+        # Код не изменился, сервисы не трогались, снимков окружений нет.
+        self.assertEqual(git(self.bot, "rev-parse", "HEAD"), self.bot_old)
+        self.assertFalse((self.root / "calls").exists())
+        self.assertEqual(list((self.root / "backups").iterdir()), [])
+        self.assertFalse((self.root / "chatbot/update-request").exists())
+        status = self.status()
+        self.assertTrue(status["checked_at"][0].endswith("Z"))
+        self.assertEqual(status["mode"], ["check"])
+        self.assertEqual(status["bot"][:3], ["update-available", self.bot_old[:7], new[:7]])
+        self.assertEqual(status["brain"][:3], ["up-to-date", self.brain_old[:7], self.brain_old[:7]])
+
+    def test_manual_update_retries_a_rolled_back_commit(self):
+        new = candidate(self.bot, {"module.py": "value = 2\n"})
+        self.prepare_remote(self.bot, new)
+        self.prepare_remote(self.brain, self.brain_old)
+        (self.root / "state/bot.state").write_text(f"failed:{new}\n", encoding="utf-8")
+        # Таймер коммит после отката не повторяет.
+        self.run_bash('''
+_check_all
+test "$UPD_BOT" = 0
+test "$BOT_RESULT" = update-available
+''')
+        self.assertEqual(git(self.bot, "rev-parse", "HEAD"), self.bot_old)
+        # Ручная заявка update его применяет.
+        (self.root / "chatbot/update-request").write_text(" update \n", encoding="utf-8")
+        self.run_bash(f'''
+flock() {{ return 0; }}
+exec 9>"$LOCK_FILE"
+_read_request
+test "$MODE" = update
+test "$FORCE" = 1
+_lock
+test ! -f "$REQUEST_FILE"
+_check_all
+test "$UPD_BOT" = 1
+test "$BOT_NEW" = {new}
+_restart_services() {{ echo restart >> "$CALLS"; }}
+_apply_update
+_updated
+''')
+        self.assertEqual(git(self.bot, "rev-parse", "HEAD"), new)
+        self.assertIn("restart", (self.root / "calls").read_text(encoding="utf-8"))
+        status = self.status()
+        self.assertEqual(status["mode"], ["update"])
+        self.assertEqual(status["bot"][:3], ["updated", self.bot_old[:7], new[:7]])
+        self.assertEqual(status["brain"][0], "up-to-date")
+
+    def test_busy_lock_leaves_the_request_for_the_next_run(self):
+        (self.root / "chatbot/update-request").write_text("update\n", encoding="utf-8")
+        self.run_bash('''
+flock() { return 1; }
+_read_request
+if _lock; then exit 9; fi
+test "$MODE" = update
+''')
+        self.assertTrue((self.root / "chatbot/update-request").exists())
+
+    def test_broken_or_absent_request_keeps_auto_mode(self):
+        self.run_bash('''
+_read_request
+test "$MODE" = auto
+test "$MANUAL" = 0
+''')
+        for content in ("", "\n", "check\nupdate\n", "pause\n"):
+            with self.subTest(content=content):
+                (self.root / "chatbot/update-request").write_text(content, encoding="utf-8")
+                self.run_bash('''
+flock() { return 0; }
+exec 9>"$LOCK_FILE"
+_read_request
+test "$MODE" = auto
+test "$MANUAL" = 1
+test "$FORCE" = 0
+_lock
+test ! -f "$REQUEST_FILE"
+''')
+
+    def test_status_detail_is_one_short_line_and_missing_file_is_harmless(self):
+        self.run_bash('''
+test ! -f "$STATUS_FILE"
+BOT_RESULT=failed
+BOT_DETAIL=$'stage\\twith\\ttabs\\nsecond line '$(printf 'x%.0s' {1..400})
+_write_status
+test -f "$STATUS_FILE"
+''')
+        status = self.status()
+        self.assertEqual(status["mode"], ["auto"])
+        self.assertEqual(status["bot"][0], "failed")
+        detail = status["bot"][3]
+        self.assertIn("stage with tabs second line", detail)
+        self.assertLessEqual(len(detail), 300)
+        self.assertNotIn("brain", status)
+
+    def test_check_mode_skips_timer_memory_and_backup_dir(self):
+        self.run_bash('''
+MODE=check
+BACKUP_DIR=""
+_remember_timer() { echo remember >> "$CALLS"; }
+if _should_apply; then exit 9; fi
+# Те же guard-и, что в _main: таймер не вспоминается, BACKUP_DIR не создаётся.
+if _should_apply; then _remember_timer; fi
+if _should_apply; then BACKUP_DIR=$(mktemp -d "$STATE_DIR/backup.XXXXXXXX"); fi
+test -z "$BACKUP_DIR"
+''')
+        self.assertFalse((self.root / "calls").exists())
+        self.assertEqual(list((self.root / "state").iterdir()), [])
+        # Обычный прогон по-прежнему применяет обновление.
+        self.run_bash('MODE=auto\n_should_apply\n')
+
+    def test_request_directory_is_removed_and_update_still_applies(self):
+        new = candidate(self.bot, {"module.py": "value = 2\n"})
+        self.prepare_remote(self.bot, new)
+        self.prepare_remote(self.brain, self.brain_old)
+        (self.root / "chatbot/update-request").mkdir()
+        (self.root / "chatbot/update-request/junk").write_text("x", encoding="utf-8")
+        self.run_bash('''
+flock() { return 0; }
+exec 9>"$LOCK_FILE"
+_read_request
+test "$MODE" = auto
+test "$MANUAL" = 1
+_lock
+test ! -e "$REQUEST_FILE"
+_check_all
+test "$UPD_BOT" = 1
+_restart_services() { echo restart >> "$CALLS"; }
+_apply_update
+_updated
+''')
+        self.assertFalse((self.root / "chatbot/update-request").exists())
+        self.assertEqual(git(self.bot, "rev-parse", "HEAD"), new)
+        self.assertEqual(self.status()["bot"][:2], ["updated", self.bot_old[:7]])
+
+    def test_fifo_request_is_removed_without_blocking_the_run(self):
+        if not self.make_fifo(self.root / "chatbot/update-request"):
+            self.skipTest("FIFO недоступен в этой среде")
+        self.run_bash('''
+flock() { return 0; }
+exec 9>"$LOCK_FILE"
+_read_request
+test "$MODE" = auto
+test "$MANUAL" = 1
+_lock
+test ! -e "$REQUEST_FILE"
+''')
+
+    def test_preexisting_status_tmp_is_replaced_not_appended(self):
+        (self.root / "chatbot/update-status.tmp").write_text("stale junk\n" * 200, encoding="utf-8")
+        self.run_bash('''
+MODE=check
+_write_status
+test -f "$STATUS_FILE"
+test ! -e "$STATUS_FILE.tmp"
+''')
+        text = (self.root / "chatbot/update-status").read_text(encoding="utf-8")
+        self.assertNotIn("stale junk", text)
+        self.assertEqual(self.status()["mode"], ["check"])
+
+    def test_status_tmp_symlink_is_not_followed(self):
+        victim = self.root / "victim"
+        victim.write_text("safe", encoding="utf-8")
+        if not self.make_link(victim, self.root / "chatbot/update-status.tmp"):
+            self.skipTest("симлинки недоступны в этой среде")
+        self.run_bash('''
+test -L "$STATUS_FILE.tmp"
+_write_status
+test -f "$STATUS_FILE"
+test ! -L "$STATUS_FILE.tmp"
+''')
+        self.assertEqual(victim.read_text(encoding="utf-8"), "safe")
+        self.assertFalse((self.root / "chatbot/update-status.tmp").exists())
+
+    def test_failed_run_before_rollback_is_not_reported_as_update_available(self):
+        self.run_bash('''
+MODE=update MANUAL=1 OUTCOME=failed
+UPD_BOT=1 UPD_BRAIN=1 BOT_RESULT=update-available BRAIN_RESULT=update-available
+BOT_OLD=1111111 BOT_NEW=2222222 BRAIN_OLD=3333333 BRAIN_NEW=4444444
+FAILURE_STAGE=bot.backup FAILURE_CODE=1 FAILURE_DETAIL="Cannot copy .venv."
+set +e
+(exit 1)
+_on_exit
+''', expected=1)
+        status = self.status()
+        self.assertEqual(status["bot"][:3], ["failed", "1111111", "2222222"])
+        self.assertIn("bot.backup (exit 1)", status["bot"][3])
+        self.assertEqual(status["brain"][:3], ["failed", "3333333", "4444444"])
+        # Коммит не откатывался, поэтому состояние для повтора не меняется.
+        self.assertFalse((self.root / "state/bot.state").exists())
 
 
 if __name__ == "__main__":

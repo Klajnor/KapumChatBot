@@ -1,0 +1,18 @@
+[Unit]
+Description=Kapum ChatBot manual update request (bot StateDirectory -> kapum-update.service)
+
+[Path]
+# Заявку пишет бот от brain в свой StateDirectory, апдейтер удаляет её до
+# проверок — поэтому файл не запускает юнит повторно. Права на запись в
+# /var/lib/kapum-chatbot есть только у brain; root-права боту не нужны.
+PathExists=/var/lib/kapum-chatbot/update-request
+Unit=kapum-update.service
+# brain может серией create/delete выжечь start-limit юнита: start-limit-hit
+# блокирует и запуск по таймеру, обновления перестанут приходить. Свой лимит
+# срабатываний у path-юнита ниже (5 за 60 с против 5 за 10 с у сервиса),
+# поэтому он отключается сам и не трогает таймер.
+TriggerLimitIntervalSec=60
+TriggerLimitBurst=5
+
+[Install]
+WantedBy=paths.target

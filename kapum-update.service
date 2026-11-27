@@ -6,7 +6,8 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-# Запускается только таймером kapum-update.timer, поэтому без [Install].
+# Запускается таймером kapum-update.timer или kapum-update-request.path
+# (ручная заявка бота), поэтому без [Install].
 # Root: скрипт делает git fetch/reset в /opt/KapumChatBot и /opt/brain,
 # pip install в их .venv и systemctl restart chat_bot.service; сам бот и
 # пользователь brain код не трогают (README, «Автообновление»).

@@ -2432,14 +2432,23 @@ sudo git -C /opt/brain remote set-url origin git@github.com:Klajnor/ObsidianBrai
 sudo ssh -F /dev/null -i /root/id_ed25519_kapum_deploy -o IdentitiesOnly=yes -o IdentityAgent=none -T git@github.com
 sudo ssh -F /dev/null -i /root/id_ed25519_brain_deploy -o IdentitiesOnly=yes -o IdentityAgent=none -T git@github.com
 
-# 4. Юниты таймера; сначала вручную проверить обновление, затем включить опрос.
-sudo cp /opt/KapumChatBot/kapum-update.service /opt/KapumChatBot/kapum-update.timer /etc/systemd/system/
+# 4. Юниты таймера и заявок из админки; сначала вручную проверить обновление,
+#    затем включить опрос.
+sudo cp /opt/KapumChatBot/kapum-update.service /opt/KapumChatBot/kapum-update.timer \
+  /opt/KapumChatBot/kapum-update-request.path /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl start kapum-update.service       # первая проверка вручную
 sudo journalctl -u kapum-update -n 50 --no-pager
 sudo systemctl enable --now kapum-update.timer
+sudo systemctl enable --now kapum-update-request.path   # заявки из /admin
 systemctl list-timers kapum-update.timer        # следующее срабатывание
+systemctl list-units 'kapum-update*'            # .path должен быть active (waiting)
 ```
+
+Установленные юниты обновлятор не заменяет: после обновления кода с новым
+юнитом `kapum-update-request.path` его нужно один раз скопировать и включить
+командами выше — иначе кнопки обновления в админке будут получать «did not
+answer».
 
 Если `/opt/brain` на сервере нет, скрипт молча обновляет только бота. Для
 проверки готовности включите `HEALTH_PORT` в серверном `.env.linux`
@@ -2495,12 +2504,81 @@ systemctl list-timers kapum-update.timer        # следующее сраба�
   показывает файл/строку, ошибка прав — путь/UID/режим, MCP — фазу handshake
   и категорию ошибки (например, отсутствующий модуль). Сырой stderr MCP,
   исходный текст, заметки и значения секретов в Telegram не пересылаются.
+- Последний прогон (в том числе ручной из админки) виден в
+  `cat /var/lib/kapum-chatbot/update-status` — файл пишет только обновлятор от
+  root, права `root:root 0644`. Поля разделены TAB: `checked_at` (UTC), `mode`
+  (`auto|check|update`), `bot` и `brain` — `<результат>\t<head7>\t<origin7>\t<detail>`.
+  Нет файла или он битый — панель показывает «No data yet».
+- Повторить проверку или обновление без бота: `echo check | sudo tee
+  /var/lib/kapum-chatbot/update-request` — заявку подхватит
+  `kapum-update-request.path`; либо напрямую `sudo systemctl start
+  kapum-update.service` (обычный прогон таймера). `echo update | sudo tee …`
+  обновляет и повторяет откаченный коммит.
+- Панель пишет «The updater did not answer (not installed, busy or failed)»,
+  если `kapum-update-request.path` не установлен или не включён, обновлятор занят
+  (`flock`) либо упал до записи статуса. Смотрите `systemctl list-units
+  'kapum-update*'` и `journalctl -u kapum-update -n 80 --no-pager`.
 
 **Ограничения:** заметки, БД и миграции данных не откатываются; автоматически
 обновляйте только обратно совместимые изменения, перед миграциями делайте
 отдельный backup SQLite. Системные пакеты и установленные systemd-юниты не
 заменяются (в них могут быть локальные пути/настройки). Защитите `master` в
 GitHub: это доверенный источник кода, который обновлятор устанавливает от root.
+
+#### Ручная проверка и обновление из админки
+
+Владелец может запустить обновление без SSH: `/admin` → **🔄 Updates** →
+**🔍 Check for updates** или **⬆ Update** (обновляет и бота, и второй мозг).
+Кнопки видны только владельцу (`OWNER_IDS`), остальным — alert «Owners only».
+
+Root-прав бот не получает. Он пишет заявку — один файл
+`/var/lib/kapum-chatbot/update-request` (`StateDirectory` бота из
+`chat_bot.service`, каталог принадлежит `brain`) с одной строкой `check` или
+`update`; бот пишет её атомарно через `.tmp` + переименование, чтобы root не
+прочитал полупустой файл. Юнит `kapum-update-request.path` по `PathExists=`
+запускает тот же `kapum-update.service`, что и таймер, и заявку удаляет сам
+обновлятор сразу после захвата `flock`.
+
+- `check` — только `git fetch` и сравнение `HEAD` с `origin/master` для обоих
+  клонов. Сервисы не останавливаются, `.venv` не копируется, `brain-pull.timer`
+  не приостанавливается, код не меняется; результат — `up-to-date` или
+  `update-available`.
+- `update` — обычное обновление; проверки те же: root-owned код, SSH-origin,
+  deploy-ключ, только fast-forward, отсутствие локальных правок, защищённые
+  пути (`check_target`). Отличие одно: заявка игнорирует ожидание после
+  откаченного коммита (`failed:<sha>` в `/var/lib/kapum-update/<repo>.state`,
+  то самое «коммит уже откатывался, ожидаю следующий»), иначе кнопка была бы
+  бесполезна именно тогда, когда нужна. Остальные проверки не ослабляются:
+  небезопасные права, diverged history или конфликт с защищёнными путями
+  дают `blocked`, а не повтор.
+- `auto` (таймер) не изменился.
+
+Статус пишется в `/var/lib/kapum-chatbot/update-status` — только обновлятором
+от root, `root:root 0644`, атомарно (`.tmp` + `O_EXCL` после удаления `.tmp`:
+каталог принадлежит `brain`, поэтому предсозданная ссылка не даст root обрезать
+чужой файл). Строки с TAB: `checked_at` (UTC), `mode` (`auto|check|update`),
+`bot` и `brain` — `<результат>\t<head7>\t<origin7>\t<detail до 300 символов>`.
+Результаты: `not-installed`, `blocked`, `up-to-date`, `update-available`,
+`updated`, `failed`. Панель показывает эти строки; файла нет или он битый —
+«No data yet». Заявка считается только обычным файлом и читается не больше
+64 байт, поэтому FIFO, каталог или огромный файл не вешают прогон; такие
+файлы обновлятор убирает. Неизвестное содержимое — обычный прогон таймера.
+
+Ограничения:
+
+- Если обновлятор уже запущен (`flock` в `/run/kapum-update.lock`), заявка **не
+  удаляется** и выполнится ближайшим прогоном таймера — в пределах ~10 минут.
+  Панель об этом предупреждает после нажатия ⬆ Update.
+- `.path` срабатывает только на появление файла, а не на каждую запись: пока
+  заявка лежит в ожидании, новое нажатие может обслуживаться следующим
+  прогоном таймера.
+- В `kapum-update-request.path` заданы `TriggerLimitIntervalSec=60` и
+  `TriggerLimitBurst=5`: без своего лимита серия create/delete от `brain`
+  выжгла бы start-limit сервиса и остановила обновления по таймеру. Свой лимит
+  отключает только `.path`, таймер продолжает работать.
+- Установленные systemd-юниты автоматически не заменяются: `kapum-update-request.path`
+  нужно один раз скопировать в `/etc/systemd/system` и включить вручную (см.
+  блок установки выше).
 
 #### Если обновление brain заблокировано из-за прав
 
